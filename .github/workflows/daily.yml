@@ -13,7 +13,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: 同步远端最新 main（避免重跑旧提交导致 push 冲突）
+        run: |
+          git fetch origin main
+          git checkout -B main origin/main
 
       - uses: actions/setup-python@v5
         with:
@@ -35,5 +42,4 @@ jobs:
           git config user.email "xuanti-bot@users.noreply.github.com"
           git add latest.json "评论选题日报.md" recent_titles.json
           git diff --cached --quiet || git commit -m "daily: 评论选题日报 $(date -u +%Y-%m-%d)"
-          git pull --rebase origin main || true
-          git push
+          git push origin main
