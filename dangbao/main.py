@@ -89,7 +89,7 @@ def collect_recent(out_dir, today, days=7, limit=4000):
                 data = json.load(f)
             for day, titles in sorted(data.items(), reverse=True):
                 d = datetime.datetime.strptime(day, "%Y-%m-%d").date()
-                if d < today_date and (today_date - d).days <= days and titles:
+                if d <= today_date and (today_date - d).days <= days and titles:
                     blocks.append(day + "：\n" + "\n".join(
                         "  %d) %s" % (i, t) for i, t in enumerate(titles, 1)))
         except Exception:  # noqa: BLE001
