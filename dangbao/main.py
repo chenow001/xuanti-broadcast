@@ -26,7 +26,7 @@ RECENT_FILE = os.path.join(ROOT, "recent_titles.json")  # 仅存近 7 天标题�
 # 兼容两种选题标题：云端模板 "## 一、某选题（时政）" 与本地模板 "### 选题 1｜某选题"
 CARD_HEAD = re.compile(
     r"^(?:##\s*([一二三四五])、(.+?)|###\s*选题\s*([1-5])\s*[｜|]\s*(.+?))\s*$", re.M)
-TYPE_TAIL = re.compile(r"[（(](时政|民生|社会话题热点)[）)]\s*$")
+TYPE_TAIL = re.compile(r"[（(](时政|民生|社会话题热点)[^）)]*[）)]\s*$")
 SECTION_TITLE = re.compile(r"(?:（\d+\s*条）|^(?:时政|民生|社会话题热点|风险提示|备选池|弃用说明|当日总结))")
 
 
