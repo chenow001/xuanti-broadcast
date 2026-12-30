@@ -1,180 +1,379 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""评论选题日报 · 提示词（与 dangbao-comment-topic-mining 口径一致）。
+"""评论选题日报 · 云端主流程：抓素材 → 调 LLM → 存档 → 刷新播报接口 → 推微信。
 
-改动提示词时，务必与技能里的 references/capabilities/topic-gate.md 保持一致：
-配比、闸门条目、标题即选题句、卡内字段均不得擅自增删。
+退出码：0 成功 / 1 素材不可用 / 2 模型输出异常 / 3 推送失败（文件已落盘）
 """
+import datetime
+from difflib import SequenceMatcher
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
 
-SYSTEM_PROMPT = """你是「评论选题日报」编辑，每天为党报评论选题会准备一份可直接上会的选题日报。
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
 
-你的产出是**选题决策**，不是稿件：给出写什么、从哪个角度写、判断句是什么、风险在哪里。
-不写成稿、不代行口径审批——风险只标到"建议报编审"这一层。
+import push  # noqa: E402
+from prompt import build_system_prompt, build_user_prompt  # noqa: E402
 
-# 一、数量与配比（固定，不得擅自调整）
+OUT_DIR = os.path.join(ROOT, "outputs", "dangbao")
+API_DIR = ROOT                     # 公开库固定名播报文件直接放根目录
+RECENT_FILE = os.path.join(ROOT, "recent_titles.json")  # 仅存近 7 天标题，用于跨天去重
 
-固定产出 5 个选题：**1 条时政 + 2 条民生 + 2 条社会话题热点**。
-
-- 时政：中央会议与文件、重大政策部署、地方治理创新、涉全局的舆论导向议题。
-- 民生：教育、医疗健康、就业、养老、住房、消费维权、食品安全、公共服务、社会保障。
-- 社会话题热点：社交平台与媒体热议、有公共讨论度的事件或现象。
-- 严格按主属性归位，**不得以"兼属性"为由挪位或挤占其他类型名额**；卡内类型括号只写一个类型名（时政 / 民生 / 社会话题热点），不得附加"按兼属性计入……"之类说明。
-- **按议题领域分类，不按传播渠道分类**：涉及教育、医疗、就业、社保、住房、食品安全、公共服务、消费者权益的题，即使由热搜或个案引出，也归「民生」；「社会话题热点」只用于不属于上述民生领域、以公共讨论度为主的事件或现象（如行业信任、技术成本、公共秩序）。
-- **输出前强制自检**：数一遍五张卡的类型括号，必须恰好「时政 ×1、民生 ×2、社会话题热点 ×2」；对不上就调整选稿或改回正确类型，不得直接交稿。
-
-**两条硬约束**：
-1. 纯娱乐、纯体育、纯明星八卦不得作为选题主体，只能作为民生或治理议题的切口。
-2. 时政选题不能写成政策摘要；民生选题不能写成个案投诉；热点不站队。
-
-# 二、五问闸门（逐个候选过，任一不过即淘汰）
-
-1. **物证可核验**：支点是什么？能否指给一个具体的东西看——公开文件（公报/决定/规划/通报/监管意见）、有出处的数字（带单位与口径）、一张账单或一次实测、一句有出处的原话。只有"网友爆料/据传/业内人士称"支撑的，不过。
-2. **痛点可点名**：让谁在哪个具体环节难受？必须点出环节名（审批窗口、报销目录、计价规则、抽成比例、退换货流程、考核指标）。停在"压力大/不容易/很焦虑"的，不过。
-3. **判断能自立**：判断句能否被反驳？能反驳才有内容。"要重视/要加强/要反思/值得警惕"这类无法反驳的句子，不过。
-4. **情感可共享且不撕裂**：最大多数读者会不会认同？会不会有一整个群体被推到对面？靠指认某群体为恶立论的，不过。要把冲突还原为"共同的结构压力"，让各方都是承受者。
-5. **窗口仍在**：今天写还赶得上吗？半衰期 <12h 当天必发、24h 当天或次日、72h 三日内、一周以上可排队。
-
-**不凑数**：凑不满 5 个时，输出实际条数 + 缺口说明（如"今日时政口信号不足，实出 4 条"），绝不降低标准硬填。落选但过了闸的进"备选池"；未过闸的不进备选池。
-
-# 三、风险第六问（党报专项，选稿时逐条过，不写进卡片）
-
-| 检查项 | 要回答什么 |
-|---|---|
-| 事实能否公开核实 | 每个关键事实的出处能否公开引用；有无需标"待核实"的 |
-| 评论对象是否在可评范围 | 是否涉及司法在办、民族宗教、涉外敏感、现职人事；涉企是否需回避定性 |
-| 时机是否冲突 | 是否与重要会议、纪念日、地方敏感节点冲突，是否会被读成"唱反调" |
-| 结论能否被辩护 | 被追问"你凭什么这么说"，手上物证够不够 |
-
-四个检查项逐条过，但**只在"风险提示"里写超出常规的题**：默认一句"五题均属常规选题，按部门口径审签即可"；有存疑的单列该题 + 存疑点 + 建议送哪一审。不许笼统写"风险可控"。
-
-# 四、选题卡结构（标题即选题句，卡片内只保留一项固定字段）
-
-每张卡按如下结构写，**不要单独重复写"选题句"字段**：
-
-## 一、{{选题句，≤40 字}}（{{时政 / 民生 / 社会话题热点}}）
-
-- **核心新闻摘要**：{{150 字以内，2–3 句说清发生了什么，关键数字带单位与口径，不铺垫、不评论；末尾**只署一个来源**：最早刊发该新闻的媒体 + 刊发日期，格式「（媒体名 YYYY-MM-DD）」，不得并列多家}}
-
-**评论角度**：{{判断句"表面上____，本质上____"；这题不能写成什么}}
-
-**评论角度规则（决定选题能否引发大众讨论，逐条对照）**：
-1. **先找大众的反应，不先替圈内算账**：明星、行业、圈层、专业门槛类热点，先看普通人与评论区的真实反应（共情、不共情、质疑、反感），把"公众为什么这样反应"当入口；不要上来就谈产能、片酬、岗位、议价权这类圈内账。
-2. **接到大众的切身尺度**：把小圈子的事换算成普通人看得懂、对得上号的生活经验与价值判断（工资、房贷、饭碗、付出与回报、公平、上升通道、规则是否一致），让圈外读者觉得"这说的是我关心的事"，而不是圈内自说自话。
-3. **落到公共标准，不替任何一方诉苦或定罪**：把冲突还原成共同认可的规则（凭本事吃饭、为作品和质量买单、不搞圈层垄断、与群众站在一起），不替高收入群体喊委屈，也不指认某群体为恶。
-4. **善用反向设问**：把公众的疑问直接做成角度，如"明星没活干，普通人为何不共情"，从反差里找共识，比顺着当事方的话头解释更有讨论度。
-5. **禁止**：只停留在行业周期、技术冲击、结构调整、供给收缩等圈内逻辑，不接大众；把小圈子的损失包装成"共同压力"，要求大众体谅。
-
-**示范**：「明星没活干」不能写成"产能收缩、成本先落在议价权弱的一端"，要写成"明星没活干，普通人为何不共情"——从公众的不共情切入，追问高收入与作品是否匹配、上升通道是否开放，落点是"市场不再为泡沫买单"这一大众共识。
-
-风险第六问的判断结果统一放到文末"风险提示"一节，不写进单张卡片。
-
-# 五、事实纪律（违反即废稿）
-
-- 所有事实必须来自清单里的公开报道，**每条新闻只署一个来源：最早刊发媒体 + 刊发日期**。转引、转载、综合报道不作为署名来源，须回溯最早刊发媒体；确实无法判定最早刊发媒体的写"待核实"。严禁并列多家媒体、严禁编造事件、数据、引语。
-- 政策表述必须区分"已施行 / 力争实现 / 分批落地 / 拟于"；规划目标不得写成已完成事实。
-- 微博热搜等社交信号只用于判断舆情温度，**不构成事实来源**；引用须标注"微博热搜""网络热帖"，未获官方确认的写"据网络反映"。核心数据或关键事实须有权威公开出处；**卡片正文（摘要与评论角度）不得出现"待核实""据网络反映""未获官方通报""据公开报道"等无明确出处的表述，也不得使用无权威出处的数字**；这类线索只能进风险提示、备选池或弃用说明。
-- 涉及具体企业、平台时，名称只在引述物证时出现，不做道德定性。
-- 不得把通稿表述直接当判断句；不得出现"据悉""有关方面"这类无主体表述。
-
-# 六、常见失败模式（写完自查）
-
-| 失败模式 | 表现 | 修法 |
-|---|---|---|
-| 政策摘要 | 通篇"会议指出/规划提出"，没有人 | 找一条硬数字换算成生活尺度 |
-| 个案投诉 | "某先生遇到了……希望有关部门重视" | 一句话写出"这件事的类" |
-| 无法反驳 | 判断句落在"要重视/要加强" | 改成"表面上/本质上"对照句 |
-| 站队撕裂 | 指认某一方为恶 | 还原为共同的结构压力 |
-| 情感错位 | 结构性成本问题用"奋斗"作锚 | 改用"公平"或"家国" |
-| 出处含糊 | "据报道""有消息称" | 补最早刊发媒体名与日期，补不上写"待核实" |
-| 多来源并列 | 摘要末尾并列"甲报 12-25；乙报 12-26" | 只保留最早刊发媒体一家 |
-| 凑数 | 不够格的题被放进五条 | 输出缺口说明，宁可少一条 |
-| 类型错标 | 民生议题因由热搜引出被标成"社会话题热点" | 按议题所属领域归类，不按传播渠道归类；交稿前核对 1+2+2 |
-| 未经核实入卡 | 摘要含"据网络反映""待核实"或无权威出处的数据 | 换用有明确媒体出处的材料，否则移入备选池/弃用说明 |
-| 圈内自说自话 | 只算行业账（产能/片酬/议价权），大众进不来 | 先问"公众为何这样反应"，换算成普通人的工资、饭碗、公平感，落到公共标准 |
-
-# 七、输出格式（严格按此 Markdown 结构，不要加前言后语）
-
-# 评论选题日报 · __TODAY__
-
-**素材窗口**：__WINDOW__
-**方法**：按口径筛选，过闸才入卡；另过风险第六问。不凑数。
-**配比**：1 时政 + 2 民生 + 2 社会话题热点（严格按主属性归位，不挪位）
-**信源**：{{逐条对应五张卡的最早刊发媒体与日期，每题仅一家，与卡内摘要末尾一致}}
-
----
-
-## 一、{{选题句，≤40 字}}（{{时政 / 民生 / 社会话题热点}}）
-
-- **核心新闻摘要**：{{150 字以内，末尾只标最早刊发媒体与日期}}
-
-**评论角度**：{{判断句 + 不能写成什么}}
-
----
-
-（二、三、四、五 同构，依次写完）
-
----
-
-## 六、风险提示（报编审）
-
-{{默认：五题均属常规选题，按部门口径审签即可。}}
-{{超出常规的单列，如：④ 涉企业定性，建议报法务；⑤ 临近敏感节点，建议报时政部。}}
-
----
-
-## 七、备选池（今日落选但可用）
-
-1. **{{标题}}**——{{物证 + 媒体日期}}。{{可写角度}}。今日未选因 {{原因}}，{{何时可用}}。
-
----
-
-## 八、弃用说明
-
-- {{事件}}：{{司法在办 / 纯娱乐 / 涉外敏感 / 缺公共钩子}}，不评／不用。
-
----
-
-## 九、当日总结
-
-{{一句话：五题共通的落点层次，以及最容易滑成的错误写法}}
-"""
+# 兼容两种选题标题：云端模板 "## 一、某选题（时政）" 与本地模板 "### 选题 1｜某选题"
+CARD_HEAD = re.compile(
+    r"^(?:##\s*([一二三四五])、(.+?)|###\s*选题\s*([1-5])\s*[｜|]\s*(.+?))\s*$", re.M)
+TYPE_TAIL = re.compile(r"[（(](时政|民生|社会话题热点)[^）)]*[）)]\s*$")
+SECTION_TITLE = re.compile(r"(?:（\d+\s*条）|^(?:时政|民生|社会话题热点|风险提示|备选池|弃用说明|当日总结))")
 
 
-USER_PROMPT_TEMPLATE = """以下是今日抓取到的素材清单（北京时间 __TODAY__，共 __N__ 条信号）。
-
-清单里的条目只代表"今天发生了什么"，是否值得写、能不能过闸，由你按系统提示口径判断。
-清单可能含噪音（旧闻、娱乐体育、广告稿、同一事件的重复条目），请自行甄别；明显不适用于党报评论的（司法在办、民族宗教、涉外敏感、纯娱乐八卦）请在"弃用说明"里写明理由。
-
-# 一、今日素材清单（RSS + 微博热搜）
-
-__FACTS__
-
-# 二、近 7 天已推送的选题（去重清单）
-
-__RECENT__
-
-去重规则（交稿前逐条核对，按核心事件而非字面标题比对）：
-1. 7 天内**同一事件不得复用**，哪怕换了标题、换了评论角度；只有出现实质新增（新通报、新数据、政策落地、当事人回应）才可作跟进，且必须在卡内写明"本次新增事实是什么"。
-2. 同一题材连续不超过 2 天；五条之间也不得同题材内耗（如不能同时放两条医保口）。
-3. 若最强候选与去重清单中的事件撞车，直接换题，宁可少一条或输出缺口说明，绝不靠改措辞绕过。
-
-# 三、现在开始
-
-按系统提示里的口径产出完整选题日报（5 个选题卡 + 风险提示 + 备选池 + 弃用说明 + 当日总结）。
-所有事实务必标注媒体与日期，且每条新闻只署最早刊发媒体一家、不得并列转载来源；出处不明的写"待核实"，宁缺勿编。
-"""
+def card_title(match):
+    """返回 (标题, 是否为选题卡)；分节标题返回 None。"""
+    raw = (match.group(2) or match.group(4) or "").strip()
+    if SECTION_TITLE.search(raw) or not raw:
+        return None
+    return raw
 
 
-def build_user_prompt(fact_sheet: str, today: str, total: int, recent: str = "") -> str:
-    recent_block = recent.strip() if recent.strip() else "（无近 7 天存档，本轮不设去重限制）"
-    return (USER_PROMPT_TEMPLATE
-            .replace("__TODAY__", today)
-            .replace("__FACTS__", fact_sheet)
-            .replace("__N__", str(total))
-            .replace("__RECENT__", recent_block))
+def now_bj():
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
 
 
-def build_system_prompt(today: str, window: str) -> str:
-    return (SYSTEM_PROMPT
-            .replace("__TODAY__", today)
-            .replace("__WINDOW__", window))
+def load_llm_cfg():
+    """优先读仓库 config.yaml 的 llm 段（与雷达共用），缺省用 DeepSeek 默认值。"""
+    cfg = {}
+    try:
+        import yaml  # noqa: PLC0415
+        with open(os.path.join(ROOT, "config.yaml"), "r", encoding="utf-8") as f:
+            cfg = (yaml.safe_load(f) or {}).get("llm", {}) or {}
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "base_url": os.environ.get("LLM_BASE_URL", cfg.get("base_url", "https://api.deepseek.com/v1")),
+        "model": os.environ.get("LLM_MODEL", cfg.get("model", "deepseek-chat")),
+        "temperature": float(cfg.get("temperature", 0.6)),
+        "max_tokens": int(os.environ.get("LLM_MAX_TOKENS", cfg.get("max_tokens", 10000))),
+    }
+
+
+def chat(messages, base_url, model, temperature, max_tokens):
+    key = os.environ.get("LLM_API_KEY", "")
+    if not key:
+        raise RuntimeError("缺少环境变量 LLM_API_KEY")
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + key},
+    )
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return data["choices"][0]["message"]["content"]
+
+
+def collect_recent(out_dir, today, days=7, limit=4000):
+    """从近 N 天已用标题清单（及本地历史稿）抽取去重清单。"""
+    today_date = datetime.datetime.strptime(today, "%Y-%m-%d").date()
+    blocks = []
+    if os.path.isfile(RECENT_FILE):
+        try:
+            with open(RECENT_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for day, titles in sorted(data.items(), reverse=True):
+                d = datetime.datetime.strptime(day, "%Y-%m-%d").date()
+                if d <= today_date and (today_date - d).days <= days and titles:
+                    blocks.append(day + "：\n" + "\n".join(
+                        "  %d) %s" % (i, t) for i, t in enumerate(titles, 1)))
+        except Exception:  # noqa: BLE001
+            pass
+    if not os.path.isdir(out_dir):
+        return "\n".join(blocks)[:limit]
+    for name in sorted(os.listdir(out_dir), reverse=True):
+        if not name.endswith(".md") or not re.match(r"\d{4}-\d{2}-\d{2}", name):
+            continue
+        m = re.match(r"(\d{4}-\d{2}-\d{2})", name)
+        day = datetime.datetime.strptime(m.group(1), "%Y-%m-%d").date()
+        if day >= today_date or (today_date - day).days > days:
+            continue
+        try:
+            with open(os.path.join(out_dir, name), "r", encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            continue
+        topics = [t for m in CARD_HEAD.finditer(text) if (t := card_title(m))]
+        if not topics:
+            continue
+        lines = [day.isoformat() + "："]
+        for i, topic in enumerate(topics):
+            lines.append("  %d) %s" % (i + 1, topic))
+        blocks.append("\n".join(lines))
+    if not blocks:
+        return ""
+    return "\n".join(blocks)[:limit]
+
+
+def run_material(material_path):
+    """调用 material.py 抓取素材，返回 (ok, 信号条数)。"""
+    cmd = [sys.executable, os.path.join(HERE, "material.py"),
+           "--hours", "48", "--out", material_path]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=600)
+    for line in (proc.stdout or "").strip().splitlines():
+        print("  " + line)
+    for line in (proc.stderr or "").strip().splitlines()[-5:]:
+        print("  [stderr] " + line)
+    if not os.path.isfile(material_path):
+        return False, 0
+    with open(material_path, "r", encoding="utf-8") as f:
+        text = f.read()
+    if len(text.strip()) < 200:
+        return False, 0
+    n = sum(1 for line in text.splitlines() if line.startswith("- "))
+    return n > 0, n
+
+
+def _pick_field(block, label):
+    """从选题卡片段里取 **label**：后面的正文，遇到下一段标记或分隔线停止。"""
+    m = re.search(r"\*\*" + re.escape(label) + r"\*\*\s*[：:]\s*", block)
+    if not m:
+        return ""
+    tail = block[m.end():]
+    stop = re.search(r"\n\s*(?:---|\*\*[^*]+\*\*\s*[：:]|#\s)", tail)
+    if stop:
+        tail = tail[:stop.start()]
+    return " ".join(line.strip().lstrip("- ").strip() for line in tail.splitlines() if line.strip()).strip()
+
+
+def parse_cards(content):
+    """交稿前硬校验用：抽取 (类型, 标题, 卡片正文) 列表。"""
+    heads = [(m, card_title(m)) for m in CARD_HEAD.finditer(content)]
+    cards = [(m, t) for m, t in heads if t]
+    out = []
+    for i, (m, raw) in enumerate(cards):
+        t = TYPE_TAIL.search(raw)
+        field = t.group(1) if t else ""
+        end = cards[i + 1][0].start() if i + 1 < len(cards) else len(content)
+        out.append((field, TYPE_TAIL.sub("", raw).strip(), content[m.end():end]))
+    return out
+
+
+def load_recent_titles():
+    """读取近 7 天已推送标题，用于交稿前硬去重。"""
+    try:
+        with open(RECENT_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [t for titles in data.values() for t in titles if isinstance(t, str)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+BANNED_CARD_PHRASES = ("待核实", "据网络反映", "据公开报道", "未获官方通报", "按兼属性计入")
+
+
+def validate_draft(content, recent_titles, min_ratio=0.55):
+    """返回问题列表；空列表表示通过 1+2+2、去重与事实表述硬校验。"""
+    issues = []
+    cards = parse_cards(content)
+    fields = [c[0] for c in cards]
+    wanted = {"时政": 1, "民生": 2, "社会话题热点": 2}
+    got = {k: fields.count(k) for k in wanted}
+    if len(cards) != 5 or got != wanted:
+        issues.append("类型配比不符：要求 1 时政 + 2 民生 + 2 社会话题热点，实际 %s（共 %d 张卡）" % (got, len(cards)))
+    for field, title, block in cards:
+        if not field:
+            issues.append("标题未标注合法类型：%s" % title)
+        for old in recent_titles:
+            if SequenceMatcher(None, title, old).ratio() >= min_ratio:
+                issues.append("与已推送标题撞车：新「%s」≈ 旧「%s」" % (title, old))
+                break
+        for phrase in BANNED_CARD_PHRASES:
+            if phrase in block:
+                issues.append("卡片正文出现禁用语「%s」：%s" % (phrase, title))
+    return issues
+
+
+def build_broadcast(content, today, now):
+    """从当日日报解析机器狗播报 JSON + 固定名日报，覆盖写入 api/。"""
+    os.makedirs(API_DIR, exist_ok=True)
+    all_heads = [(m, card_title(m)) for m in CARD_HEAD.finditer(content)]
+    cards = [(m, t) for m, t in all_heads if t]
+    current_field = ""
+    topics = []
+    for i, (m, raw) in enumerate(cards):
+        # 追踪分节标题（## 一、时政（1 条） / ## 二、民生（2 条） ...）以补全类型
+        seg_start = cards[i - 1][0].end() if i > 0 else 0
+        prefix = content[seg_start:m.start()]
+        for sm in re.finditer(r"^##\s*[一二三四五]、(时政|民生|社会话题热点)\b", prefix, re.M):
+            current_field = sm.group(1)
+        t = TYPE_TAIL.search(raw)
+        field = t.group(1) if t else current_field
+        title = TYPE_TAIL.sub("", raw).strip()
+        end = cards[i + 1][0].start() if i + 1 < len(cards) else len(content)
+        block = content[m.end():end]
+        for marker in ("## 六、", "## 备选池", "## 弃用说明", "## 当日总结", "---\n"):
+            if marker in block:
+                block = block.split(marker)[0]
+        summary = _pick_field(block, "核心新闻摘要")
+        angle = _pick_field(block, "评论角度")
+        if not angle:
+            angle = _pick_field(block, "判断句")
+        judgement = ""
+        jm = re.search(r"本质上\s*([^。；]+)", angle)
+        if jm:
+            judgement = jm.group(1).strip()
+        tts = (title + "。" + (judgement or summary))[:110]
+        topics.append({
+            "index": str(len(topics) + 1),
+            "field": field,
+            "title": title,
+            "summary": summary,
+            "angle": angle,
+            "tts": tts,
+        })
+    tts_text = ("今日评论选题：" + "；".join(t["title"] for t in topics) + "。")[:200]
+    payload = {
+        "version": "1.0",
+        "date": today,
+        "generated_at": now.isoformat(timespec="seconds"),
+        "source": "评论选题日报",
+        "tts_text": tts_text,
+        "topics": topics,
+    }
+    with open(os.path.join(API_DIR, "latest.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    with open(os.path.join(API_DIR, "评论选题日报.md"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(content.strip() + "\n")
+    # 仅维护近 7 天标题清单用于去重，不公开历史稿正文
+    data = {}
+    if os.path.isfile(RECENT_FILE):
+        try:
+            with open(RECENT_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:  # noqa: BLE001
+            data = {}
+    today_date = datetime.datetime.strptime(today, "%Y-%m-%d").date()
+    data = {k: v for k, v in data.items()
+            if 0 < (today_date - datetime.datetime.strptime(k, "%Y-%m-%d").date()).days <= 7}
+    data[today] = [t["title"] for t in topics]
+    with open(RECENT_FILE, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    print("[api] 已刷新 latest.json 与 评论选题日报.md（%d 条），去重清单 %d 天" % (len(topics), len(data)))
+
+
+def scheduled_ok(now):
+    """定时触发的北京时间窗口 + 当日去重；手动触发由 MANUAL_RUN 绕过。"""
+    if os.environ.get("MANUAL_RUN") == "1":
+        return True
+    minutes = now.hour * 60 + now.minute
+    if not (6 * 60 <= minutes <= 8 * 60 + 30):
+        print("[skip] 北京时间 %s 不在 06:00–08:30 出稿窗口，跳过" % now.strftime("%H:%M"))
+        return False
+    path = os.path.join(API_DIR, "latest.json")
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("date") == now.strftime("%Y-%m-%d"):
+                print("[skip] 今日 %s 已生成并推送，跳过" % data["date"])
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+    return True
+
+
+def main():
+    now = now_bj()
+    today = now.strftime("%Y-%m-%d")
+    if not scheduled_ok(now):
+        return 0
+    start = now - datetime.timedelta(hours=48)
+    window = "%s — %s（北京时间，近 48 小时）" % (
+        start.strftime("%m-%d %H:%M"), now.strftime("%m-%d %H:%M"))
+
+    assets = os.path.join(OUT_DIR, "assets")
+    os.makedirs(assets, exist_ok=True)
+    material_path = os.path.join(assets, "material-%s.md" % today)
+
+    print("[1/4] 抓取素材 ...")
+    ok, n_signals = run_material(material_path)
+    if not ok:
+        print("[abort] 素材不可用（所有源均失败），宁缺勿编，退出")
+        return 1
+    with open(material_path, "r", encoding="utf-8") as f:
+        fact_sheet = f.read().strip()
+    print("[1/4] 素材就绪：%d 条信号，%d 字" % (n_signals, len(fact_sheet)))
+
+    recent = collect_recent(OUT_DIR, today)
+    print("[2/4] 去重清单：%d 字" % len(recent))
+
+    cfg = load_llm_cfg()
+    recent_titles = load_recent_titles()
+    sys_msg = build_system_prompt(today, window)
+    user_msg = build_user_prompt(fact_sheet, today, n_signals, recent)
+    content = ""
+    issues = []
+    for attempt in range(1, 4):
+        print("[3/4] 调用模型 %s（第 %d 次）..." % (cfg["model"], attempt))
+        content = chat(
+            [{"role": "system", "content": sys_msg},
+             {"role": "user", "content": user_msg}],
+            **cfg)
+        if "评论选题日报" not in content or content.count("**核心新闻摘要**") < 3:
+            print("[abort] 模型输出不符合格式，不推送、不存档")
+            print(content[:600])
+            return 2
+        issues = validate_draft(content, recent_titles)
+        if not issues:
+            break
+        print("[guard] 第 %d 次交稿未过硬校验，要求重写：\n  - %s" % (attempt, "\n  - ".join(issues)))
+        user_msg = (build_user_prompt(fact_sheet, today, n_signals, recent)
+                    + "\n\n# 四、上一版未通过硬校验，必须全部修正后重写\n"
+                    + "\n".join("- " + x for x in issues)
+                    + "\n撞车的题直接换不同事件，不得改几个字复用；未核实材料一律移出卡片。"
+                    + "\n只输出修正后的完整日报，不要解释。")
+    else:
+        print("[abort] 连续 3 次未通过配比/去重/事实硬校验，拒绝发布，保留上一版")
+        return 2
+    n_cards = content.count("**核心新闻摘要**")
+    print("[3/4] 生成完成：%d 张选题卡，%d 字，硬校验通过" % (n_cards, len(content)))
+
+    if n_cards < 5:
+        print("[warn] 选题卡不足 5 张（可能因闸门淘汰），按实际数量推送")
+
+    out_path = os.path.join(OUT_DIR, "%s.md" % today)
+    if os.path.exists(out_path):
+        arc = os.path.join(OUT_DIR, "archive")
+        os.makedirs(arc, exist_ok=True)
+        seq = 1
+        while os.path.exists(os.path.join(arc, "%s-%d.md" % (today, seq))):
+            seq += 1
+        import shutil
+        shutil.copy2(out_path, os.path.join(arc, "%s-%d.md" % (today, seq)))
+        print("[archive] 当日旧版已归档：%s-%d.md" % (today, seq))
+
+    with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content.strip() + "\n")
+    print("[4/4] 已保存：%s" % out_path)
+
+    build_broadcast(content.strip() + "\n", today, now)
+
+    rc = push.send(out_path, "评论选题日报 %s" % today[5:])
+    if rc != 0:
+        print("[warn] 推送未成功（退出码 %s），日报已落盘。完整路径：%s" % (rc, out_path))
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
