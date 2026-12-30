@@ -5,6 +5,7 @@
 退出码：0 成功 / 1 素材不可用 / 2 模型输出异常 / 3 推送失败（文件已落盘）
 """
 import datetime
+from difflib import SequenceMatcher
 import json
 import os
 import re
@@ -152,6 +153,54 @@ def _pick_field(block, label):
     return " ".join(line.strip().lstrip("- ").strip() for line in tail.splitlines() if line.strip()).strip()
 
 
+def parse_cards(content):
+    """交稿前硬校验用：抽取 (类型, 标题, 卡片正文) 列表。"""
+    heads = [(m, card_title(m)) for m in CARD_HEAD.finditer(content)]
+    cards = [(m, t) for m, t in heads if t]
+    out = []
+    for i, (m, raw) in enumerate(cards):
+        t = TYPE_TAIL.search(raw)
+        field = t.group(1) if t else ""
+        end = cards[i + 1][0].start() if i + 1 < len(cards) else len(content)
+        out.append((field, TYPE_TAIL.sub("", raw).strip(), content[m.end():end]))
+    return out
+
+
+def load_recent_titles():
+    """读取近 7 天已推送标题，用于交稿前硬去重。"""
+    try:
+        with open(RECENT_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [t for titles in data.values() for t in titles if isinstance(t, str)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+BANNED_CARD_PHRASES = ("待核实", "据网络反映", "据公开报道", "未获官方通报", "按兼属性计入")
+
+
+def validate_draft(content, recent_titles, min_ratio=0.55):
+    """返回问题列表；空列表表示通过 1+2+2、去重与事实表述硬校验。"""
+    issues = []
+    cards = parse_cards(content)
+    fields = [c[0] for c in cards]
+    wanted = {"时政": 1, "民生": 2, "社会话题热点": 2}
+    got = {k: fields.count(k) for k in wanted}
+    if len(cards) != 5 or got != wanted:
+        issues.append("类型配比不符：要求 1 时政 + 2 民生 + 2 社会话题热点，实际 %s（共 %d 张卡）" % (got, len(cards)))
+    for field, title, block in cards:
+        if not field:
+            issues.append("标题未标注合法类型：%s" % title)
+        for old in recent_titles:
+            if SequenceMatcher(None, title, old).ratio() >= min_ratio:
+                issues.append("与已推送标题撞车：新「%s」≈ 旧「%s」" % (title, old))
+                break
+        for phrase in BANNED_CARD_PHRASES:
+            if phrase in block:
+                issues.append("卡片正文出现禁用语「%s」：%s" % (phrase, title))
+    return issues
+
+
 def build_broadcast(content, today, now):
     """从当日日报解析机器狗播报 JSON + 固定名日报，覆盖写入 api/。"""
     os.makedirs(API_DIR, exist_ok=True)
@@ -222,9 +271,32 @@ def build_broadcast(content, today, now):
     print("[api] 已刷新 latest.json 与 评论选题日报.md（%d 条），去重清单 %d 天" % (len(topics), len(data)))
 
 
+def scheduled_ok(now):
+    """定时触发的北京时间窗口 + 当日去重；手动触发由 MANUAL_RUN 绕过。"""
+    if os.environ.get("MANUAL_RUN") == "1":
+        return True
+    minutes = now.hour * 60 + now.minute
+    if not (6 * 60 <= minutes <= 8 * 60 + 30):
+        print("[skip] 北京时间 %s 不在 06:00–08:30 出稿窗口，跳过" % now.strftime("%H:%M"))
+        return False
+    path = os.path.join(API_DIR, "latest.json")
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("date") == now.strftime("%Y-%m-%d"):
+                print("[skip] 今日 %s 已生成并推送，跳过" % data["date"])
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+    return True
+
+
 def main():
     now = now_bj()
     today = now.strftime("%Y-%m-%d")
+    if not scheduled_ok(now):
+        return 0
     start = now - datetime.timedelta(hours=48)
     window = "%s — %s（北京时间，近 48 小时）" % (
         start.strftime("%m-%d %H:%M"), now.strftime("%m-%d %H:%M"))
@@ -246,18 +318,35 @@ def main():
     print("[2/4] 去重清单：%d 字" % len(recent))
 
     cfg = load_llm_cfg()
-    print("[3/4] 调用模型 %s ..." % cfg["model"])
-    content = chat(
-        [{"role": "system", "content": build_system_prompt(today, window)},
-         {"role": "user", "content": build_user_prompt(fact_sheet, today, n_signals, recent)}],
-        **cfg)
-
-    n_cards = content.count("**核心新闻摘要**")
-    if "评论选题日报" not in content or n_cards < 3:
-        print("[abort] 模型输出不符合格式（选题卡 %d 张），不推送、不存档" % n_cards)
-        print(content[:600])
+    recent_titles = load_recent_titles()
+    sys_msg = build_system_prompt(today, window)
+    user_msg = build_user_prompt(fact_sheet, today, n_signals, recent)
+    content = ""
+    issues = []
+    for attempt in range(1, 4):
+        print("[3/4] 调用模型 %s（第 %d 次）..." % (cfg["model"], attempt))
+        content = chat(
+            [{"role": "system", "content": sys_msg},
+             {"role": "user", "content": user_msg}],
+            **cfg)
+        if "评论选题日报" not in content or content.count("**核心新闻摘要**") < 3:
+            print("[abort] 模型输出不符合格式，不推送、不存档")
+            print(content[:600])
+            return 2
+        issues = validate_draft(content, recent_titles)
+        if not issues:
+            break
+        print("[guard] 第 %d 次交稿未过硬校验，要求重写：\n  - %s" % (attempt, "\n  - ".join(issues)))
+        user_msg = (build_user_prompt(fact_sheet, today, n_signals, recent)
+                    + "\n\n# 四、上一版未通过硬校验，必须全部修正后重写\n"
+                    + "\n".join("- " + x for x in issues)
+                    + "\n撞车的题直接换不同事件，不得改几个字复用；未核实材料一律移出卡片。"
+                    + "\n只输出修正后的完整日报，不要解释。")
+    else:
+        print("[abort] 连续 3 次未通过配比/去重/事实硬校验，拒绝发布，保留上一版")
         return 2
-    print("[3/4] 生成完成：%d 张选题卡，%d 字" % (n_cards, len(content)))
+    n_cards = content.count("**核心新闻摘要**")
+    print("[3/4] 生成完成：%d 张选题卡，%d 字，硬校验通过" % (n_cards, len(content)))
 
     if n_cards < 5:
         print("[warn] 选题卡不足 5 张（可能因闸门淘汰），按实际数量推送")
